@@ -2,19 +2,14 @@ name: infer_turbo wheel
 
 on:
   pull_request:
-    branches: [infer_turbo]
+    branches: ['*release']
     paths:
       - 'plugins/infer_turbo/**'
       - 'tests/ut/infer_turbo/**'
       - 'tests/e2e/infer_turbo/**'
       - '.github/workflows/infer_turbo_wheel.yml'
   push:
-    branches: [infer_turbo]
-    paths:
-      - 'plugins/infer_turbo/**'
-      - 'tests/ut/infer_turbo/**'
-      - 'tests/e2e/infer_turbo/**'
-      - '.github/workflows/infer_turbo_wheel.yml'
+    branches: ['*release']
   workflow_dispatch:
 
 permissions:
@@ -41,11 +36,17 @@ jobs:
           cd "$RUNNER_TEMP"
           python "$GITHUB_WORKSPACE/tests/ut/infer_turbo/test_quant_allreduce.py"
       - name: Identify the tested wheel
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
         id: package
         run: |
           filename=$(basename dist/*.whl)
           version=$(python -c "from importlib.metadata import version; print(version('infer_turbo'))")
           baseline=$(python -c "from importlib.metadata import requires; print(next(r.split('==')[1] for r in requires('infer_turbo') if r.startswith('vllm-ascend==')))")
+          if [[ "$TARGET_BRANCH" == *release && "$TARGET_BRANCH" != "${baseline}release" ]]; then
+            echo "::error::Wheel requires vllm-ascend $baseline but targets branch $TARGET_BRANCH"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
           echo "filename=$filename" >> "$GITHUB_OUTPUT"
@@ -74,12 +75,12 @@ jobs:
 
   release:
     needs: build-and-test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/infer_turbo' && github.repository == 'yudenggao001/vllm-ascend'
+    if: github.event_name == 'push' && endsWith(github.ref, 'release') && github.repository == 'NAIE-lab/infer-turbo'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     concurrency:
-      group: infer-turbo-release-${{ needs.build-and-test.outputs.version }}
+      group: infer-turbo-release-${{ needs.build-and-test.outputs.baseline }}-${{ needs.build-and-test.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -91,7 +92,7 @@ jobs:
           VERSION: ${{ needs.build-and-test.outputs.version }}
           BASELINE: ${{ needs.build-and-test.outputs.baseline }}
         run: |
-          tag="infer-turbo-v$VERSION"
+          tag="v${BASELINE}-infer-turbo-v${VERSION}"
           wheel=$(basename dist/*.whl)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists. This build is available in Actions."

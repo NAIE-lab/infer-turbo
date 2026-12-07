@@ -1,3 +1,9 @@
+# infer-turbo
+
+`0.30.0release` 面向 vLLM 和 vLLM Ascend 0.30.0，集成 PR #19000 的量化 AllReduce。增量 wheel 安装到已有推理环境，通信量化通过 `quantized_all_reduce_config.enable` 显式开启。
+
+从本仓库 fork 后，以 `0.30.0release` 为目标分支提交特性 PR。插件源码、构建命令、安装方法和测试步骤见[团队开发与安装指南](plugins/infer_turbo/README.md)。已发布的 wheel 见[团队 Releases](https://github.com/NAIE-lab/infer-turbo/releases)。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm-ascend/main/docs/source/logos/vllm-ascend-logo-text-dark.png">
