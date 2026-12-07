@@ -4,17 +4,18 @@
 
 ## 下载与安装
 
-| 已安装的 vLLM / vLLM Ascend | 插件版本 | 下载 Python wheel |
+| 已安装的 vLLM / vLLM Ascend | 插件版本 | wheel 文件与获取方式 |
 | --- | --- | --- |
-| 两者均为 0.30.0 | **0.1.1** | **[infer_turbo-0.1.1-py3-none-any.whl](https://github.com/yudenggao001/vllm-ascend/releases/download/infer-turbo-v0.1.1/infer_turbo-0.1.1-py3-none-any.whl)** |
+| 两者均为 0.30.0 | **0.2.0 · PR #19000** | 使用本次交付的 `infer_turbo-0.2.0-py3-none-any.whl`，或按下文从本分支构建。 |
+| 两者均为 0.30.0 | 0.1.1 · 历史 TP2 示例 | [下载 0.1.1 wheel](https://github.com/yudenggao001/vllm-ascend/releases/download/infer-turbo-v0.1.1/infer_turbo-0.1.1-py3-none-any.whl) |
 
-点击文件名下载 wheel，激活运行 vLLM 的 Python 环境，然后在下载目录执行：
+已发布版本可点击文件名下载。验证尚未发布的版本时，使用本次构建产物中的同名 wheel。激活运行 vLLM 的 Python 环境，然后在 wheel 所在目录执行：
 
 ```bash
-pip install infer_turbo-0.1.1-py3-none-any.whl
+pip install infer_turbo-0.2.0-py3-none-any.whl
 ```
 
-该版本的下载页列出了 wheel 文件、SHA-256 和 CI 验证记录。多节点安装与回滚见第 5 节。[查看 0.1.1 下载页](https://github.com/yudenggao001/vllm-ascend/releases/tag/infer-turbo-v0.1.1)
+**还需启用通信量化。** 将 `{"quantized_all_reduce_config":{"enable":true}}` 合入服务已有的 `--additional-config`，重启服务和全部 worker。不设置时默认关闭。发布后的下载页提供 SHA-256 和 CI 记录，多节点安装与回滚见第 5 节。[查看已发布版本](https://github.com/yudenggao001/vllm-ascend/releases)
 
 本指南的验收范围是 wheel 的构建、安装、插件入口发现和双进程 CPU 数值测试。首次验证已在 Windows 和 Ubuntu 上通过；NPU 推理精度和加速效果需单独测量。[首次通过的 CI 记录](https://github.com/yudenggao001/vllm-ascend/actions/runs/47738360101)
 
@@ -43,16 +44,24 @@ git switch --no-track -c feat/quant-allreduce team/infer_turbo
 | --- | --- | --- |
 | [平台选择通信器](../../vllm_ascend/platform.py) | [platform.py](src/platform.py) | 适配 `NPUPlatform.get_device_communicator_cls()`，返回 Turbo 子类路径。 |
 | [NPU 通信器](../../vllm_ascend/distributed/device_communicators/npu_communicator.py) | [distributed/device_communicators/npu_communicator.py](src/distributed/device_communicators/npu_communicator.py) | `TurboNPUCommunicator` 继承上游类，在 `all_reduce()` 选择量化或原有路径。 |
-| 上述通信器使用的新增算法 | [distributed/device_communicators/quant_allreduce.py](src/distributed/device_communicators/quant_allreduce.py) | Turbo 专有辅助模块，与调用方放在同一目录。两端共享量化尺度，先限制每个 rank 的编码范围，再执行 INT8 SUM；非有限值触发 BF16 回退。 |
+| 配置工厂 | [ascend_config.py](src/ascend_config.py) | 注册具备 PR 配置字段的子类，复用正式版配置校验，处理 TP 上限、FlashComm1/SP 互斥和旧版显式开关。 |
+| PR #19000 数值实现 | [quantized_all_reduce.py](src/distributed/device_communicators/quantized_all_reduce.py) | 各 rank 共享逐通道 FP32 最大绝对值，按 `127 // world_size` 设定编码范围，使用 NPU 量化、INT8 SUM 和 NPU 反量化，返回独立 BF16 结果。 |
 
 开发下一项优化时，先定位目标调用点，再在对应相对路径添加适配代码。新增辅助函数就近放在所属模块。若两个优化共用同一个通信器入口，应在已有适配器中明确两者的选择顺序。
 插件自身的注册入口保留在 [plugin.py](src/plugin.py)，由 [pyproject.toml](pyproject.toml) 声明为 `infer_turbo.plugin:register`。打包时，setuptools 将 `src/` 映射为 Python 包 `infer_turbo`，其子目录沿用同一导入前缀；根目录的 `vllm_ascend/` 供开发时对照。提交特性时在 [tests/ut/infer_turbo](../../tests/ut/infer_turbo/test_quant_allreduce.py) 添加覆盖该路径的测试。
 
-当前示例面向 Atlas A2 的普通 TP 通信器，需要 TP=2、`--enforce-eager`，且输入为至少二维、元素数 ≥ 8,388,608 的 NPU BF16 张量（16 MiB 起）。阈值是示例参数。融合 MatMul/AllReduce 或直接调用 HCCL 的路径会绕过该通信器。量化有数值误差，额外的 MAX、转换和同步都会影响性能。
+0.2.0 集成 [PR #19000](https://github.com/vllm-project/vllm-ascend/pull/19000) 在官方 0.30.0 上的回移。**安装后默认关闭，启动服务时显式开启**：
+
+```bash
+vllm serve /path/to/model --tensor-parallel-size 4 \
+  --additional-config '{"quantized_all_reduce_config":{"enable":true,"min_numel":16777216}}'
+```
+
+已有 `--additional-config` 时把字段合入同一个 JSON。每个 worker 都必须安装相同 wheel 并重启。量化适用于 Atlas A2、2～8 个 rank 的通信组、至少二维且最后一维 ≥64 的 BF16 张量，默认门限为单次通信 32 MiB。TP4、图模式和 MTP 均不被强制关闭；小载荷继续使用原精度。FlashComm1/SP 替换 TP AllReduce 时会关闭此优化，融合通信可能绕过该入口。CPU 侧不读取 NPU 张量标量。日志 `Quantized AllReduce enabled` 表示配置已生效，各通信器首次实际执行量化后记录 `infer_turbo PR19000 INT8 AllReduce executed`。worker 计数器是 Python 调用次数，图重放不会重复计数。
 
 ### 提交前在本地复现 wheel 验证
 
-从仓库根目录开始，使用独立的 Python 3.12 环境执行以下命令。临时目录可避免测试意外导入工作区代码。CI 也使用 PyTorch 2.10.0 CPU 和 Gloo，此步骤无需 NPU。
+从仓库根目录开始，使用独立的 Python 3.12 环境执行以下命令。临时目录可避免测试意外导入工作区代码。CI 也使用 PyTorch 2.10.0 CPU 和模拟的 NPU 算子，此步骤无需 NPU。
 
 ```bash
 REPO=$(pwd)
@@ -64,7 +73,7 @@ python -m pip install --no-deps --force-reinstall "$TEST_DIR"/dist/*.whl
 (cd "$TEST_DIR" && python "$REPO/tests/ut/infer_turbo/test_quant_allreduce.py")
 ```
 
-测试通过时输出 `OK`。其中目录检查会确认 wheel 包含与上游同路径的通信器，且没有打入 `vllm_ascend/` 文件。`--no-deps` 用于这次 CPU 打包测试，跳过 vLLM、Ascend 运行时依赖。覆盖范围包括插件入口函数的发现和导入；真实引擎启动、HCCL 通信和模型性能属于另一项验证。仓库另附[可选的双卡基准脚本](../../tests/e2e/infer_turbo/bench_tp2.py)。
+测试通过时输出 `OK`。其中目录检查会确认 wheel 包含与上游同路径的通信器，且没有打入 `vllm_ascend/` 文件。`--no-deps` 用于这次 CPU 打包测试，跳过 vLLM、Ascend 运行时依赖。覆盖范围包括插件入口函数的发现和导入；真实引擎启动、HCCL 通信和模型性能属于另一项验证。仓库另附[可选的多卡基准脚本](../../tests/e2e/infer_turbo/bench_quantized_all_reduce.py)。
 
 ## 3. 将特性 PR 合回团队分支
 
@@ -73,7 +82,7 @@ python -m pip install --no-deps --force-reinstall "$TEST_DIR"/dist/*.whl
 ```bash
 git add plugins/infer_turbo tests/ut/infer_turbo
 git diff --cached --stat
-git commit -s -m "feat(infer_turbo): add quantized TP2 AllReduce"
+git commit -s -m "feat(infer_turbo): integrate PR 19000 quantized AllReduce"
 git push -u origin feat/quant-allreduce
 ```
 
@@ -83,7 +92,7 @@ git push -u origin feat/quant-allreduce
 
 ## 4. 下载合入后 CI 构建的 wheel
 
-**给使用者。** 安装已发布版本时，在本文开头按 vLLM Ascend 基线选择对应行，直接下载 `.whl`。每个版本有独立下载页和校验值，无需从多次 CI 运行中挑选。
+**给使用者。** 本地验证版本随报告交付 wheel 和校验值。安装公开发布版本时，在本文开头按 vLLM Ascend 基线选择已发布的文件，或到团队仓库的 Releases 按版本下载。
 
 **给开发者。** 要验证 PR 或某次合入的特定提交，打开 [infer_turbo wheel 工作流](https://github.com/yudenggao001/vllm-ascend/actions/workflows/infer_turbo_wheel.yml)，选择对应分支和提交 SHA 的成功运行，在摘要的 **下载本次构建** 中点击带完整文件名的链接。这里下载的是 ZIP，解压得到 wheel。产物名包含插件版本和目标 vLLM Ascend 版本；同版本的不同提交以运行记录区分。
 
@@ -91,12 +100,12 @@ git push -u origin feat/quant-allreduce
 
 ## 5. 在已有 vLLM Ascend 0.30.0 的环境中安装
 
-将下载的 wheel 复制到每个 worker 的 Python 环境。在 wheel 所在目录，用启动 vLLM 的同一个解释器安装。以下命令以 0.1.1 为例，其他版本请替换文件名。
+将下载的 wheel 复制到每个 worker 的 Python 环境。在 wheel 所在目录，用启动 vLLM 的同一个解释器安装。以下命令以 0.2.0 为例，其他版本请替换文件名。
 
 ```bash
 python -m pip show vllm vllm-ascend
 # 确认两者均为 0.30.0 后安装本地 wheel
-pip install infer_turbo-0.1.1-py3-none-any.whl
+pip install infer_turbo-0.2.0-py3-none-any.whl
 python -m pip check
 python -m pip show infer_turbo
 ```
@@ -109,4 +118,4 @@ python -m pip show infer_turbo
 python -c "from importlib.metadata import distribution; d = distribution('infer_turbo'); print(d.version, [(e.name, e.value) for e in d.entry_points if e.group == 'vllm.general_plugins'])"
 ```
 
-0.1.1 应显示 `infer_turbo.plugin:register`。需要关闭单项优化时，在已有 `--additional-config` 中合入 `{"infer_turbo_quant_allreduce": false}` 并重启。需要回滚整个插件时，在每个 worker 执行 `python -m pip uninstall -y infer_turbo` 并重启。
+0.2.0 应显示 `infer_turbo.plugin:register`。需要关闭单项优化时，在已有 `--additional-config` 中合入 `{"quantized_all_reduce_config":{"enable":false}}` 并重启。需要回滚整个插件时，在每个 worker 执行 `python -m pip uninstall -y infer_turbo` 并重启。

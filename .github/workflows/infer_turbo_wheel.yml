@@ -108,6 +108,8 @@ jobs:
             echo "pip install $wheel"
             echo '~~~'
             echo
+            echo '通信量化默认关闭。请将 `{"quantized_all_reduce_config":{"enable":true}}` 合入已有的 `--additional-config`，并重启服务和所有 worker。'
+            echo
             echo "SHA-256：\`$checksum\`"
             echo
             echo "[CPU 打包验证记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) · 提交 \`$GITHUB_SHA\`"
