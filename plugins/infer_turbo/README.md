@@ -6,12 +6,12 @@
 
 | 已安装的 vLLM / vLLM Ascend | 插件版本 | wheel 文件与获取方式 |
 | --- | --- | --- |
-| 两者均为 0.30.0 | **0.2.0 · PR #19000** | [0.2.0 发布页及 wheel](https://github.com/NAIE-lab/infer-turbo/releases/tag/v0.30.0-infer-turbo-v0.2.0)，也可按下文从本分支构建。 |
+| 两者均为 0.30.0 | **0.2.1 · PR #19000** | [0.2.1 发布页及 wheel](https://github.com/NAIE-lab/infer-turbo/releases/tag/v0.30.0-infer-turbo-v0.2.1)，也可按下文从本分支构建。 |
 
 使用有权访问团队仓库的 GitHub 账号，在 Releases 下载对应版本的 wheel。验证 PR 时，从对应 Actions 运行下载构建产物。激活运行 vLLM 的 Python 环境，然后在 wheel 所在目录执行：
 
 ```bash
-pip install infer_turbo-0.2.0-py3-none-any.whl
+pip install infer_turbo-0.2.1-py3-none-any.whl
 ```
 
 **还需启用通信量化。** 将 `{"quantized_all_reduce_config":{"enable":true}}` 合入服务已有的 `--additional-config`，重启服务和全部 worker。不设置时默认关闭。发布后的下载页提供 SHA-256 和 CI 记录，多节点安装与回滚见第 5 节。[查看已发布版本](https://github.com/NAIE-lab/infer-turbo/releases)
@@ -47,9 +47,10 @@ git switch --no-track -c feat/quant-allreduce team/0.30.0release
 | PR #19000 数值实现 | [quantized_all_reduce.py](src/distributed/device_communicators/quantized_all_reduce.py) | 各 rank 共享逐通道 FP32 最大绝对值，按 `127 // world_size` 设定编码范围，使用 NPU 量化、INT8 SUM 和 NPU 反量化，返回独立 BF16 结果。 |
 
 开发下一项优化时，先定位目标调用点，再在对应相对路径添加适配代码。新增辅助函数就近放在所属模块。若两个优化共用同一个通信器入口，应在已有适配器中明确两者的选择顺序。
+平台发现阶段的 `infer_turbo.plugin:register_platform_config` 会先注册配置字段，供独立启动的 EngineCore 和 worker 在解析配置时使用。该入口返回 None，设备平台继续由官方 Ascend 插件提供。
 插件自身的注册入口保留在 [plugin.py](src/plugin.py)，由 [pyproject.toml](pyproject.toml) 声明为 `infer_turbo.plugin:register`。打包时，setuptools 将 `src/` 映射为 Python 包 `infer_turbo`，其子目录沿用同一导入前缀；根目录的 `vllm_ascend/` 供开发时对照。提交特性时在 [tests/ut/infer_turbo](../../tests/ut/infer_turbo/test_quant_allreduce.py) 添加覆盖该路径的测试。
 
-0.2.0 集成 [PR #19000](https://github.com/vllm-project/vllm-ascend/pull/19000) 在官方 0.30.0 上的回移。**安装后默认关闭，启动服务时显式开启**：
+0.2.1 集成 [PR #19000](https://github.com/vllm-project/vllm-ascend/pull/19000) 在官方 0.30.0 上的回移。**安装后默认关闭，启动服务时显式开启**：
 
 ```bash
 vllm serve /path/to/model --tensor-parallel-size 4 \
@@ -99,12 +100,12 @@ git push -u origin feat/quant-allreduce
 
 ## 5. 在已有 vLLM Ascend 0.30.0 的环境中安装
 
-将下载的 wheel 复制到每个 worker 的 Python 环境。在 wheel 所在目录，用启动 vLLM 的同一个解释器安装。以下命令以 0.2.0 为例，其他版本请替换文件名。
+将下载的 wheel 复制到每个 worker 的 Python 环境。在 wheel 所在目录，用启动 vLLM 的同一个解释器安装。以下命令以 0.2.1 为例，其他版本请替换文件名。
 
 ```bash
 python -m pip show vllm vllm-ascend
 # 确认两者均为 0.30.0 后安装本地 wheel
-pip install infer_turbo-0.2.0-py3-none-any.whl
+pip install infer_turbo-0.2.1-py3-none-any.whl
 python -m pip check
 python -m pip show infer_turbo
 ```
@@ -117,4 +118,4 @@ python -m pip show infer_turbo
 python -c "from importlib.metadata import distribution; d = distribution('infer_turbo'); print(d.version, [(e.name, e.value) for e in d.entry_points if e.group == 'vllm.general_plugins'])"
 ```
 
-0.2.0 应显示 `infer_turbo.plugin:register`。需要关闭单项优化时，在已有 `--additional-config` 中合入 `{"quantized_all_reduce_config":{"enable":false}}` 并重启。需要回滚整个插件时，在每个 worker 执行 `python -m pip uninstall -y infer_turbo` 并重启。
+0.2.1 应显示 `infer_turbo.plugin:register`。需要关闭单项优化时，在已有 `--additional-config` 中合入 `{"quantized_all_reduce_config":{"enable":false}}` 并重启。需要回滚整个插件时，在每个 worker 执行 `python -m pip uninstall -y infer_turbo` 并重启。

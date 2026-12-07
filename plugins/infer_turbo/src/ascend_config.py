@@ -8,7 +8,6 @@ from vllm.logger import init_logger
 
 from vllm_ascend import ascend_config
 from vllm_ascend.config_utils import config
-from vllm_ascend.utils import _flashcomm_switch_enabled, enable_dense_sp
 
 logger = init_logger(__name__)
 
@@ -34,6 +33,8 @@ class TurboAscendConfig(ascend_config.AscendConfig):
             options = dataclasses.replace(options, enable=self.infer_turbo_quant_allreduce)
         if options.enable:
             from infer_turbo.distributed.device_communicators.quantized_all_reduce import MAX_VALID_WORLD_SIZE
+
+            from vllm_ascend.utils import _flashcomm_switch_enabled, enable_dense_sp
 
             parallel = vllm_config.parallel_config
             flashcomm = _flashcomm_switch_enabled(vllm_config) or self.enable_dsa_cp

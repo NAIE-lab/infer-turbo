@@ -14,6 +14,8 @@ class TestTurboWheel(unittest.TestCase):
         package = distribution("infer_turbo")
         (entry,) = package.entry_points.select(group="vllm.general_plugins", name="infer_turbo")
         self.assertEqual(entry.load().__module__, "infer_turbo.plugin")
+        (early,) = package.entry_points.select(group="vllm.platform_plugins", name="infer_turbo")
+        self.assertEqual(early.load().__name__, "register_platform_config")
         files = {str(path).replace("\\", "/") for path in package.files}
         module = TURBO_COMMUNICATOR.rsplit(".", 1)[0]
         self.assertEqual(module.split(".", 1)[1], BASE_COMMUNICATOR.rsplit(".", 1)[0].split(".", 1)[1])
