@@ -6,7 +6,7 @@
 
 | 已安装的 vLLM / vLLM Ascend | 插件版本 | wheel 文件与获取方式 |
 | --- | --- | --- |
-| 两者均为 0.30.0 | **0.2.0 · PR #19000** | 从[团队 Releases](https://github.com/NAIE-lab/infer-turbo/releases) 下载 `infer_turbo-0.2.0-py3-none-any.whl`，或按下文从本分支构建。 |
+| 两者均为 0.30.0 | **0.2.0 · PR #19000** | [0.2.0 发布页及 wheel](https://github.com/NAIE-lab/infer-turbo/releases/tag/v0.30.0-infer-turbo-v0.2.0)，也可按下文从本分支构建。 |
 
 使用有权访问团队仓库的 GitHub 账号，在 Releases 下载对应版本的 wheel。验证 PR 时，从对应 Actions 运行下载构建产物。激活运行 vLLM 的 Python 环境，然后在 wheel 所在目录执行：
 
@@ -20,7 +20,7 @@ pip install infer_turbo-0.2.0-py3-none-any.whl
 
 ## 1. 从团队分支拉个人特性分支
 
-首次参与时，在 GitHub 上将团队仓库 fork 到个人账号。如果 GitHub 提示已有同网络的 fork，可以复用个人仓库。以下命令使用 Bash，示例特性分支名为 `feat/quant-allreduce`。将 `YOUR_GITHUB_LOGIN` 换成自己的账号。[团队分支](https://github.com/NAIE-lab/infer-turbo/tree/0.30.0release)
+有仓库读取权限的成员可以[创建个人私有 fork](https://github.com/NAIE-lab/infer-turbo/fork)。若已创建过，直接复用个人 fork。以下命令使用 Bash，示例特性分支名为 `feat/quant-allreduce`。将 `YOUR_GITHUB_LOGIN` 换成自己的账号。[团队分支](https://github.com/NAIE-lab/infer-turbo/tree/0.30.0release)
 
 ```bash
 # 首次配置：origin 指向个人仓库，team 指向团队仓库
@@ -91,7 +91,7 @@ git push -u origin feat/quant-allreduce
 
 ## 4. 下载合入后 CI 构建的 wheel
 
-**给使用者。** 本地验证版本随报告交付 wheel 和校验值。安装已发布版本时，在本文开头按 vLLM Ascend 基线选择已发布的文件，或到团队仓库的 Releases 按版本下载。
+**给使用者。** 在本文开头按基线选择对应的 Release，从 Assets 下载 wheel，并用发布说明中的 SHA-256 核验文件。
 
 **给开发者。** 要验证 PR 或某次合入的特定提交，打开 [infer_turbo wheel 工作流](https://github.com/NAIE-lab/infer-turbo/actions/workflows/infer_turbo_wheel.yml)，选择对应分支和提交 SHA 的成功运行，在摘要的 **下载本次构建** 中点击带完整文件名的链接。这里下载的是 ZIP，解压得到 wheel。产物名包含插件版本和目标 vLLM Ascend 版本；同版本的不同提交以运行记录区分。
 
