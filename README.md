@@ -4,6 +4,8 @@
 
 从本仓库 fork 后，以 `0.30.0release` 为目标分支提交特性 PR。插件源码、构建命令、安装方法和测试步骤见[团队开发与安装指南](plugins/infer_turbo/README.md)。已发布的 wheel 见[团队 Releases](https://github.com/NAIE-lab/infer-turbo/releases)。
 
+本仓库的 GitHub Actions 构建和测试增量 wheel。上游的镜像发布、硬件测试等工作流保存在 [.github/upstream-workflows](.github/upstream-workflows)，供对照基线时查阅。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm-ascend/main/docs/source/logos/vllm-ascend-logo-text-dark.png">
