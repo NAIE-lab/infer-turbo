@@ -44,6 +44,7 @@ python -m pip show infer-turbo
 | --- | --- | --- |
 | INT8 AllReduce 通信量化 | Atlas A2 上多卡推理中的大张量通信，默认关闭。 | [配置示例、生效日志和回滚方式](docs/features/quantized-allreduce.md) |
 | 目标模型 LM Head 在线量化 | Model Runner V2，A2/A3 使用动态 INT8，A5 使用 MXFP8，默认关闭。 | [配置、兼容范围和验证方式](docs/features/lm-head-quantization.md) |
+| Qwen DFlash2 | 0.30.0 Model Runner V2，A2/A3 | [启用 GDN 复用和 FA3 0.6.0](docs/features/dflash2.md) · [125 实测](tests/performance.md) |
 
 ### 3. 验证效果与回滚
 
