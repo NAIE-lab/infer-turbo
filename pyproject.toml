@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "infer-turbo"
-version = "0.2.3"
+version = "0.2.4"
 description = "Incremental inference optimizations for vLLM Ascend 0.30.0"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["vllm==0.30.0", "vllm-ascend==0.30.0"]
+
+[project.optional-dependencies]
+fa3 = ["flash-attn-npu==0.6.0"]
 
 [project.entry-points."vllm.general_plugins"]
 infer_turbo = "infer_turbo.plugin:register"

@@ -47,6 +47,7 @@ python -m pip show infer-turbo
 | --- | --- | --- |
 | INT8 AllReduce 通信量化 | Atlas A2 上的 2～8 个 rank 将符合条件的 BF16 张量转为 INT8 做 AllReduce，再返回 BF16。单次通信的默认门限为 32 MiB。 | `{"quantized_all_reduce_config":{"enable":true}}`。[配置与验证](docs/features/quantized-allreduce.md) |
 | 目标模型 LM Head 在线量化 | Model Runner V2 加载模型时，在线量化与输入词嵌入权重独立的 FP16/BF16 输出头。Atlas A2/A3 使用动态 INT8，A5 使用 MXFP8。 | 设置 `VLLM_USE_V2_MODEL_RUNNER=1`，并配置 `{"lm_head_quantization":"w8a8_dynamic"}`。[兼容范围与验证](docs/features/lm-head-quantization.md) |
+| Qwen DFlash2 | 0.30.0 Model Runner V2，A2/A3 | [启用 GDN 复用和 FA3 0.6.0](docs/features/dflash2.md) · [125 实测](tests/performance.md) |
 
 ### 3. 验证效果与回滚
 
