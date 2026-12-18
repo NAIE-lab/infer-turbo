@@ -135,7 +135,19 @@ def _launch_decode(ops, inputs, state, pages, starts, accepted, out, buffers):
     out.copy_(result)
 
 
-def run_paged_gdn(ops, meta, inputs, state, out, prefill_buffers=None):
+def prefill_plan(meta):
+    """Form the device page lists once, never by reading an NPU scalar on the host."""
+    pages = meta.prefill_state_indices
+    read = torch.where(meta.prefill_has_initial_state, pages, -1)
+    rows = meta.non_spec_prefill_metadata.chunk.cu_seqlens_host[-1]
+    calls = tuple(
+        (tokens, read[requests], pages[requests], offsets, chunks)
+        for tokens, requests, offsets, chunks in _prefill_groups(meta)
+    )
+    return rows, calls
+
+
+def run_paged_gdn(ops, meta, inputs, state, out, prefill_buffers=None, *, plan=None, reuse_out=False):
     """Dispatch the partitions produced by the Ascend v0.30.0 GDN builder."""
     spec = meta.spec_decode_metadata
     mixed_spec = spec is not None and (meta.num_prefills > 0 or meta.num_decodes > 0)
@@ -178,29 +190,42 @@ def run_paged_gdn(ops, meta, inputs, state, out, prefill_buffers=None):
             pages = pages[:, 0]
         _launch_decode(ops, decode_inputs, state, pages.unsqueeze(1), starts, None, decode_out, prefill_buffers)
     if meta.num_prefills:
-        host_starts = meta.non_spec_prefill_metadata.chunk.cu_seqlens_host
-        rows = host_starts[-1]
-        groups = getattr(meta, "_mega_gdn_prefill_groups", None)
-        if groups is None:
-            groups = meta._mega_gdn_prefill_groups = tuple(_prefill_groups(meta))
-        qkv, z, b, a = (t[n:n + rows] for t in inputs)
+        if plan is None:
+            # Preserve the legacy route's per-call read indices and cached groups.
+            groups = getattr(meta, "_mega_gdn_prefill_groups", None)
+            if groups is None:
+                groups = meta._mega_gdn_prefill_groups = tuple(_prefill_groups(meta))
+            rows = meta.non_spec_prefill_metadata.chunk.cu_seqlens_host[-1]
+            pages = meta.prefill_state_indices
+            read = torch.where(meta.prefill_has_initial_state, pages, -1)
+            calls = tuple((t, read[r], pages[r], offsets, chunks) for t, r, offsets, chunks in groups)
+        else:
+            rows, calls = plan
+        if n == 0 and rows == non_spec_out.shape[0] == inputs[0].shape[0]:
+            qkv, z, b, a = inputs
+            dest = non_spec_out
+        else:
+            qkv, z, b, a = (t[n:n + rows] for t in inputs)
+            dest = non_spec_out[n:n + rows]
         weight, conv, a_log, bias, ssm, norm = state
-        pages = meta.prefill_state_indices
-        read = torch.where(meta.prefill_has_initial_state, pages, -1)
-        dest = non_spec_out[n:n + rows]
+        result = dest
         if prefill_buffers is not None:
             q_buf, b_buf, a_buf, z_buf, scratch_out = (t[:rows] for t in prefill_buffers)
             qkv, b, a, z = (q_buf.copy_(qkv), b_buf.copy_(b), a_buf.copy_(a), z_buf.copy_(z))
-            scratch_out.copy_(dest)
-        result = dest if prefill_buffers is None else scratch_out
-        for tokens, requests, offsets, chunks in groups:
+            if not reuse_out:
+                scratch_out.copy_(dest)
+                result = scratch_out
+        for tokens, read, write, offsets, chunks in calls:
+            if tokens.start == 0 and tokens.stop == rows:
+                tq, tb, ta, tz, target = qkv, b, a, z, result
+            else:
+                tq, tb, ta, tz, target = qkv[tokens], b[tokens], a[tokens], z[tokens], result[tokens]
             ops.mega_gdn_paged_prefill(
-                qkv[tokens], b[tokens], a[tokens], z[tokens], weight, conv, a_log, bias,
-                read[requests], pages[requests], ssm, offsets, norm, chunks * z.shape[1],
-                global_null=True, out=result[tokens],
+                tq, tb, ta, tz, weight, conv, a_log, bias, read, write, ssm, offsets, norm,
+                chunks * z.shape[1], global_null=True, out=target,
             )
-        if prefill_buffers is not None:
-            dest.copy_(scratch_out)
+        if result is not dest:
+            dest.copy_(result)
     if mixed_spec and prefix is None:
         out.index_copy_(0, indices.long(), non_spec_out)
 

@@ -2,7 +2,7 @@
 """GDN on the stock Ascend metadata builder, without installing an xllm_ops alias."""
 
 import torch
-from infer_turbo.ops.mega_gdn import _prefill_buffers, project_gdn, run_paged_gdn
+from infer_turbo.ops.mega_gdn import _prefill_buffers, prefill_plan, project_gdn, run_paged_gdn
 
 from .runtime import bf16, dynamic, hook
 
@@ -47,7 +47,10 @@ def valid_bank(conv, ssm, device, width, nv, q):
         and conv.stride()[1:] == (width, 1)
         and ssm.shape == (conv.size(0), nv, 128, 128)
         and ssm.stride()[1:] == (16384, 128, 1)
-        and all(t.stride(0) >= t[0].numel() and t.stride(0) * t.element_size() % 32 == 0 for t in (conv, ssm))
+        and conv.stride(0) >= conv.size(1) * width
+        and ssm.stride(0) >= nv * 16384
+        and conv.stride(0) * conv.element_size() % 32 == 0
+        and ssm.stride(0) * ssm.element_size() % 32 == 0
     )
 
 
@@ -127,6 +130,45 @@ def partitions(meta, device):
         ):
             return False
     return True
+
+
+def _batch_plan(meta, device):
+    """The Ascend builder creates a new metadata object for each scheduler step."""
+    cached = getattr(meta, "_turbo_gdn_batch", None)
+    if cached is not None and cached[0] == device:
+        return cached
+    valid = partitions(meta, device)
+    q = meta.spec_decode_metadata.spec_causal_conv1d.cache_indices.size(1) if valid and meta.num_spec_decodes else 1
+    plan = prefill_plan(meta) if valid and meta.num_prefills else None
+    batch = device, valid, q, plan
+    # Do not cache user-supplied metadata outside the hooked builder's lifetime.
+    if hasattr(meta, "_turbo_gdn_batch"):
+        meta._turbo_gdn_batch = batch
+    return batch
+
+
+def _fp32(layer, name):
+    """Reuse converted constants only while PyTorch can track in-place updates."""
+    tensor = getattr(layer, name)
+    if tensor.dtype == torch.float32:
+        return tensor
+    if tensor.is_inference() or torch.is_grad_enabled():
+        return tensor.float()
+    key = "_turbo_fp32_" + name
+    entry = getattr(layer, key, None)
+    version = tensor._version
+    if entry is None or entry[0] is not tensor or entry[1] != version or entry[2].device != tensor.device:
+        entry = tensor, version, tensor.float()
+        setattr(layer, key, entry)
+    return entry[2]
+
+
+def _small_prefill(inputs, rows):
+    # recordStream retains the backing storage of a view. A short slice of a
+    # large projection must still be copied into the stream-owned work buffers.
+    return rows <= 256 and all(
+        t.dtype == torch.bfloat16 and t.untyped_storage().nbytes() <= 2 * 1024 * 1024 for t in inputs
+    )
 
 
 def full_weights(layer, x, width, nv):
@@ -225,7 +267,7 @@ def with_stock_layout(layer, meta, original, *args):
 def install_gdn(provider, qwen):
     import torch_npu
     from infer_ops.ops import gdn
-    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
     from vllm.forward_context import get_forward_context
     from vllm.utils.torch_utils import direct_register_custom_op
     from vllm_ascend.ops.gdn import _get_packed_conv_weights
@@ -249,9 +291,10 @@ def install_gdn(provider, qwen):
     def build(original, builder, *args, **kwargs):
         meta = original(builder, *args, **kwargs)
         mark_spec_prefix(meta, getattr(builder, "spec_sequence_masks_cpu", None))
+        meta._turbo_gdn_batch = None
         return meta
 
-    def core(x: torch.Tensor, out: torch.Tensor, layer_name: str) -> None:
+    def core(x: torch.Tensor, layer_name: str) -> torch.Tensor:
         ctx = get_forward_context()
         layer = ctx.no_compile_layers[layer_name]
         nv = layer.num_v_heads // layer.tp_size
@@ -263,17 +306,11 @@ def install_gdn(provider, qwen):
             _prefill_buffers(x.device, torch.npu.current_stream(x.device), layer._turbo_rows, width, nv)
             layer._turbo_full = full_weights(layer, x, width, nv) if full else None
             # Profile the original projections too, before KV sizing.
-            out.copy_(fallback(layer, x))
-            return
+            return fallback(layer, x)
         meta = ctx.attn_metadata[layer_name]
         conv, ssm = layer.kv_cache
         weight = _get_packed_conv_weights(layer)
-        valid = partitions(meta, x.device)
-        q = (
-            meta.spec_decode_metadata.spec_causal_conv1d.cache_indices.shape[-1]
-            if valid and meta.num_spec_decodes
-            else 1
-        )
+        _, valid, q, plan = _batch_plan(meta, x.device)
         if not (
             valid
             and valid_bank(conv, ssm, x.device, width, nv, q)
@@ -282,31 +319,51 @@ def install_gdn(provider, qwen):
             and layer.norm.weight.shape == (128,)
             and layer.dt_bias.shape == layer.A_log.shape == (nv,)
         ):
-            out.copy_(with_stock_layout(layer, meta, fallback, x))
-            return
-        state = weight, conv, layer.A_log.float(), layer.dt_bias.float(), ssm, layer.norm.weight
-        result = x.new_zeros((x.shape[0], nv, 128))
+            return with_stock_layout(layer, meta, fallback, x)
+        state = weight, conv, _fp32(layer, "A_log"), _fp32(layer, "dt_bias"), ssm, layer.norm.weight
+        shape = (x.shape[0], nv, 128)
         weights = getattr(layer, "_turbo_full", None)
         pages = full_pages(meta, x.shape[0]) if weights is not None else None
         if pages is not None:
+            result = x.new_zeros(shape)
             quant, scale = torch_npu.npu_dynamic_quant(x, dst_type=torch.int8)
             gdn.mega_gdn_full_decode(
                 quant, scale.flatten(), x, *weights, *state[:5], *pages, state[-1], global_null=True, out=result
             )
         else:
             inputs = project_gdn(layer, x)
+            buffers = None
+            if meta.num_prefills and x.size(0) <= layer._turbo_rows and not _small_prefill(inputs, x.size(0)):
+                buffers = _prefill_buffers(x.device, torch.npu.current_stream(x.device), layer._turbo_rows, width, nv)
+            # Pure prefill has no decode segment aliasing the start of scratch.
+            # Its result is consumed by out_proj on this stream before the next
+            # layer reuses scratch. Keep mixed batches and padded tails separate.
+            reuse = (
+                buffers is not None and not meta.num_spec_decodes and not meta.num_decodes
+                and plan[0] == x.size(0)
+            )
+            result = buffers[-1][:x.size(0)].zero_() if reuse else x.new_zeros(shape)
             if not dense_decode(decode, meta, inputs, state, result):
-                buffers = None
-                if meta.num_prefills and x.shape[0] <= layer._turbo_rows:
-                    buffers = _prefill_buffers(
-                        x.device, torch.npu.current_stream(x.device), layer._turbo_rows, width, nv
-                    )
-                run_paged_gdn(gdn, meta, inputs, state, result, buffers)
-        out.copy_(layer.out_proj(result.flatten(1))[0])
+                run_paged_gdn(gdn, meta, inputs, state, result, buffers, plan=plan, reuse_out=reuse)
+        return layer.out_proj(result.flatten(1))[0]
 
-    direct_register_custom_op(
-        op_name="infer_turbo_paged_gdn", op_func=eager_break_during_capture(core), mutates_args=["out"]
-    )
+    # Breakable graphs replay Python segments with caller-owned stable buffers.
+    # Standard graphs can consume the projection directly without a hidden copy.
+    inplace = is_breakable_cudagraph_enabled()
+    if inplace:
+        def core_into(x: torch.Tensor, out: torch.Tensor, layer_name: str) -> None:
+            out.copy_(core(x, layer_name))
+
+        direct_register_custom_op(
+            op_name="infer_turbo_paged_gdn", op_func=eager_break_during_capture(core_into), mutates_args=["out"]
+        )
+    else:
+        def fake_core(x, layer_name):
+            return torch.empty_like(x)
+
+        direct_register_custom_op(
+            op_name="infer_turbo_paged_gdn", op_func=core, mutates_args=[], fake_impl=fake_core
+        )
 
     @hook(target, "__init__")
     def init(original, layer, config, vllm_config, *args, **kwargs):
@@ -323,8 +380,11 @@ def install_gdn(provider, qwen):
             if metadata is not None and hidden_states.device.type == "npu":
                 return with_stock_layout(self, metadata[self.prefix], original, hidden_states, output)
             return original(self, hidden_states, output)
-        result = torch.empty_like(hidden_states)
-        torch.ops.vllm.infer_turbo_paged_gdn(hidden_states, result, self.prefix)
+        if inplace:
+            result = torch.empty_like(hidden_states)
+            torch.ops.vllm.infer_turbo_paged_gdn(hidden_states, result, self.prefix)
+        else:
+            result = torch.ops.vllm.infer_turbo_paged_gdn(hidden_states, self.prefix)
         if output is not None:
             output[: result.size(0)] = result
         return result

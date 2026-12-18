@@ -59,6 +59,8 @@ Enable it through ``--additional-config`` (see vllm_ascend.ascend_config):
   "Quantized all-reduce enabled (min_numel=..., max_q=...)".
 """
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
@@ -105,8 +107,89 @@ class QuantizedAllReduce:
         # 32 MiB by default, the measured break-even rounded up. See docstring.
         self.min_numel = min_numel
         self.quantized_calls = 0
+        self.split_mixed = (
+            self.world_size == 4
+            and os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "1"
+            and os.environ.get("INFER_TURBO_SPLIT_MIXED_AR") == "1"
+        )
+        self.mixed_splits = 0
+        self.full_step_limit = 0
+        self.decode_rows = 1
+        self.full_step_bypasses = 0
+        if self.split_mixed:
+            from vllm.config.vllm import get_current_vllm_config_or_none
+
+            cfg = get_current_vllm_config_or_none()
+            if cfg is not None:
+                budget = cfg.scheduler_config.max_num_batched_tokens
+                # Keep the original collective when a single large prompt
+                # leaves no room for another long prompt and all other rows
+                # are at most a verification step. This avoids a second
+                # collective and concatenating almost the whole token budget.
+                self.full_step_limit = budget - min(2048, budget // 8)
+                draft = getattr(cfg.speculative_config, "num_speculative_tokens", 0)
+                self.decode_rows = 1 + (draft or 0)
+                logger.info("infer_turbo mixed AR limit=%d verification=%d",
+                            self.full_step_limit, self.decode_rows)
+
+    @staticmethod
+    def _boundary(ends, rows):
+        # V2 places verification/decode first, then prefill by increasing
+        # scheduled length. Only use CPU offsets with exact row coverage.
+        if not isinstance(ends, list) or len(ends) < 2 or type(ends[-1]) is not int or ends[-1] != rows:
+            return 0
+        prev = 0
+        largest = 0
+        for end in ends[:-1]:
+            if type(end) is not int or end <= prev or end >= rows:
+                return 0
+            largest = max(largest, end - prev)
+            prev = end
+        return prev if rows - prev >= 2 * largest else 0
+
+    def _mixed_boundary(self, rows):
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+
+        if not is_forward_context_available():
+            return 0
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, dict):
+            for meta in metadata.values():
+                ends = getattr(meta, "actual_seq_lengths_q", None)
+                if isinstance(ends, list) and ends and type(ends[-1]) is int and ends[-1] == rows:
+                    cut = self._boundary(ends, rows)
+                    if cut and self.full_step_limit and rows - cut > self.full_step_limit:
+                        prev = 0
+                        for end in ends[:-1]:
+                            if end - prev > self.decode_rows:
+                                return cut
+                            prev = end
+                        self.full_step_bypasses += 1
+                        return 0
+                    return cut
+        return 0
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if (self.split_mixed and input_.ndim == 2 and input_.dtype == torch.bfloat16
+                and input_.shape[1] >= 64 and input_.numel() >= self.min_numel
+                and input_.is_contiguous()):
+            cut = self._mixed_boundary(input_.shape[0])
+            if cut:
+                # BF16 reduction mutates its argument. Keep the original input
+                # intact even if only one side crosses the quantization gate.
+                def reduce_part(x):
+                    if x.numel() < self.min_numel:
+                        x = x.clone()
+                    return self._reduce(x)
+
+                result = torch.cat((reduce_part(input_[:cut]), reduce_part(input_[cut:])), dim=0)
+                self.mixed_splits += 1
+                if self.mixed_splits == 1:
+                    logger.info("infer_turbo mixed TP split executed: rows=%d cut=%d", input_.shape[0], cut)
+                return result
+        return self._reduce(input_)
+
+    def _reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if not self.supported:
             # Oversized groups (ep/mc2 = DP x PCP x TP) are out of scope: keep
             # the plain bf16 path rather than failing at start-up.

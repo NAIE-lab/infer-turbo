@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import os
 import unittest
 from enum import Enum
 from importlib.metadata import distribution
@@ -48,6 +49,86 @@ class TestTurboWheel(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "only validated on"),
         ):
             self.wrapper(4, 16777216)
+
+    def test_split_requires_both_flags_and_tp4(self):
+        for runner, flag, size in (("1", None, 4), ("1", "0", 4), ("0", "1", 4), ("1", "1", 2)):
+            with self.subTest(runner=runner, flag=flag, size=size), patch.dict(os.environ):
+                os.environ["VLLM_USE_V2_MODEL_RUNNER"] = runner
+                os.environ.pop("INFER_TURBO_SPLIT_MIXED_AR", None)
+                if flag is not None:
+                    os.environ["INFER_TURBO_SPLIT_MIXED_AR"] = flag
+                wrapper = self.wrapper(size, 256)
+                self.assertFalse(wrapper.split_mixed)
+                x = torch.empty((8, 64), dtype=torch.bfloat16)
+                with patch.object(wrapper, "_mixed_boundary") as inspect, patch.object(wrapper, "_reduce") as reduce:
+                    self.assertIs(wrapper.all_reduce(x), reduce.return_value)
+                    inspect.assert_not_called()
+                    reduce.assert_called_once_with(x)
+
+    def test_near_full_step_with_verification_only(self):
+        from types import SimpleNamespace as NS
+        cfg = NS(scheduler_config=NS(max_num_batched_tokens=21504),
+                 speculative_config=NS(num_speculative_tokens=5))
+        ctx = NS(attn_metadata={})
+        mod = NS(is_forward_context_available=lambda: True, get_forward_context=lambda: ctx)
+        with patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1", "INFER_TURBO_SPLIT_MIXED_AR": "1"}), patch.dict(
+            "sys.modules", {"vllm.config.vllm": NS(get_current_vllm_config_or_none=lambda: cfg),
+                            "vllm.forward_context": mod}
+        ):
+            wrapper = self.wrapper(4, 256)
+            self.assertEqual(wrapper.full_step_limit, 19456)
+            self.assertEqual(wrapper.decode_rows, 6)
+            for ends, want in [
+                ([6, 12, 20492], 0), ([1, 20481], 0), ([6, 19462], 6),
+                ([6, 258, 20738], 258), ([6, 12, 8204], 12), ([6, 10758, 21000], 0),
+            ]:
+                ctx.attn_metadata["layer"] = NS(actual_seq_lengths_q=ends)
+                self.assertEqual(wrapper._mixed_boundary(ends[-1]), want)
+            self.assertEqual(wrapper.full_step_bypasses, 2)
+            cfg.speculative_config = None
+            self.assertEqual(self.wrapper(4, 256).decode_rows, 1)
+
+    def test_mixed_row_layout(self):
+        cut = self.kernel.QuantizedAllReduce._boundary
+        self.assertEqual(cut([6, 12, 112, 312], 312), 112)
+        self.assertEqual(cut([4608, 14336], 14336), 4608)
+        for ends in (None, [], [312], [100, 211, 312], [112, 312],
+                     [0, 312], [40, 40, 312], [2, 300], [6, 33.0, 312],
+                     [6, torch.tensor(312)], [90, 95, 99, 210, 312]):
+            self.assertEqual(cut(ends, 312), 0)
+
+    def test_split_preserves_input_and_row_order(self):
+        from types import SimpleNamespace
+        with patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1", "INFER_TURBO_SPLIT_MIXED_AR": "1"}):
+            with patch.dict("sys.modules", {"vllm.config.vllm": SimpleNamespace(
+                get_current_vllm_config_or_none=lambda: None
+            )}):
+                wrapper = self.wrapper(4, 256)
+            self.assertTrue(wrapper.split_mixed)
+            self.assertFalse(self.wrapper(8, 256).split_mixed)
+        x = torch.arange(6 * 64).reshape(6, 64).to(torch.bfloat16)
+        backup = x.clone()
+        ctx = SimpleNamespace(attn_metadata={"skip": None, "a": SimpleNamespace(actual_seq_lengths_q=[2, 6])})
+        mod = SimpleNamespace(is_forward_context_available=lambda: True, get_forward_context=lambda: ctx)
+
+        def emulate(chunk):
+            if chunk.shape[0] == 2:
+                return chunk.add_(1)
+            return chunk * 2
+
+        with patch.dict("sys.modules", {"vllm.forward_context": mod}), patch.object(
+            wrapper, "_reduce", side_effect=emulate
+        ) as reduce:
+            y = wrapper.all_reduce(x)
+            self.assertTrue(torch.equal(x, backup))
+            self.assertTrue(torch.equal(y, torch.cat((x[:2] + 1, x[2:] * 2))))
+            self.assertEqual(wrapper.mixed_splits, 1)
+            self.assertEqual(reduce.call_count, 2)
+            for metadata in (None, {}, {"a": SimpleNamespace(actual_seq_lengths_q=[4, 6])}):
+                ctx.attn_metadata = metadata
+                self.assertTrue(torch.equal(wrapper.all_reduce(x), x * 2))
+            self.assertEqual(wrapper.mixed_splits, 1)
+            self.assertEqual(reduce.call_count, 5)
 
     def test_bf16_fallback(self):
         for ranks, shape, dtype, threshold in [

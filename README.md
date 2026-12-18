@@ -115,7 +115,7 @@ vllm serve /path/to/model --tensor-parallel-size 4 \
 
 ## 优化特性
 
-`main` 提供 **12 个独立开关**，包括原有五项优化和 [infer-ops 的七个领域](#infer-ops-算子)。**0.2.6 正式版共六项**，即下表五项和 [infer-ops GDN](https://github.com/NAIE-lab/infer-turbo/blob/0.2.6/docs/features/infer-ops-gdn.md)。所有开关默认关闭。
+`main` 提供原有五项优化和 [infer-ops 的 7 个领域](#infer-ops-算子)，另可选择[混批调度与分段归约](docs/features/mixed-prefill.md)。**0.2.6 正式版共六项**，即下表五项和 [infer-ops GDN](https://github.com/NAIE-lab/infer-turbo/blob/0.2.6/docs/features/infer-ops-gdn.md)。所有开关默认关闭。
 
 ### 共有的五项基础优化
 
@@ -146,6 +146,10 @@ vllm serve /path/to/model --tensor-parallel-size 4 \
 | [W8A8 量化](docs/features/infer-ops.md#dspark-和-量化) | 1 | 动态 INT8 矩阵乘，同一开关还控制 [Qwen MTP 首批预填充的有效行裁剪](docs/features/infer-ops.md#qwen-mtp-首批-prefill) | `INFER_TURBO_ENABLE_INFER_OPS_QUANT=1` |
 
 各 rank 使用相同的环境变量，修改后重启服务和所有 worker。调用不满足[算子约束](docs/features/infer-ops.md#调度与回退)时沿用原实现。两个 GDN 开关同时开启时，`xllm_ops` 优先。验证 infer-ops 的 GDN 时，请先设置 `INFER_TURBO_ENABLE_MEGA_GDN=0`。
+
+### 混批调度与分段归约
+
+使用 V2 异步调度时，可通过 `--async-scheduling --scheduler-cls infer_turbo.prefill_policy.PrefillScheduler` 调整长提示的入批时机。启用 TP4 INT8 AllReduce 后，还可单独设置 `INFER_TURBO_SPLIT_MIXED_AR=1`，让混批中的短段和长段分别判断是否量化。参见[配置、回退条件和实测结果](docs/features/mixed-prefill.md)。
 
 ### 从源码安装
 

@@ -2,6 +2,8 @@
 
 此特性适用于 vLLM / vLLM Ascend 0.30.0 和 Atlas A2，随 infer-turbo 0.2.0 起提供。建议使用 0.2.5 或更新版本。0.2.5 修复了 `GroupCoordinatorPatch` 直接创建原生通信器时绕过量化的问题。先完成插件安装，再按下文启用。 [下载与安装指南](../../README.md#使用指南)
 
+使用 V2 和 TP4 时，可另设 `INFER_TURBO_SPLIT_MIXED_AR=1`，按长短段分别应用量化阈值。默认沿用整批归约。参见[混批调度与分段归约](mixed-prefill.md)。
+
 ## 启用条件与配置
 
 通信量化将符合条件的 BF16 张量量化为 INT8 后执行 AllReduce，再返回 BF16 结果。对 Atlas A2 上的四卡服务，可用以下命令启动。将 `/path/to/model` 换成模型路径。已有 `--additional-config` 时，只把 `quantized_all_reduce_config` 字段合入原 JSON，保留其他设置。
